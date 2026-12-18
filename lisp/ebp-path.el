@@ -96,13 +96,20 @@ neither one owns it."
     (signal 'ebp-path-refused (list 'not-absolute)))
   (when (file-remote-p file)
     (signal 'ebp-path-refused (list 'remote)))
-  (let ((true (file-truename file))
-        (dirs (delq nil (mapcar (lambda (d)
-                                  (and (file-directory-p d) (file-truename d)))
-                                (ebp-local-paths roots)))))
-    (unless dirs
-      (signal 'ebp-path-refused (list 'no-roots)))
-    (unless (cl-some (lambda (root) (file-in-directory-p true root)) dirs)
+  (let* ((true (file-truename file))
+         (true-dir (file-name-as-directory true))
+         (any-dir nil)
+         (matched
+          (cl-some (lambda (d)
+                     (when (file-directory-p d)
+                       (setq any-dir t)
+                       (string-prefix-p
+                        (file-name-as-directory (file-truename d))
+                        true-dir)))
+                   (ebp-local-paths roots))))
+    (unless matched
+      (unless any-dir
+        (signal 'ebp-path-refused (list 'no-roots)))
       (signal 'ebp-path-refused (list 'outside-roots)))
     (pcase require
       ('readable (unless (file-readable-p true)

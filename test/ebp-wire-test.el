@@ -3091,3 +3091,22 @@ that GnuTLS's `:public-key-id-sha256' is the SPKI SHA-256 the spec names."
 
 (provide 'ebp-wire-test)
 ;;; ebp-wire-test.el ends here
+
+(ert-deftest ebp-test-client-section-patch-negotiates-before-reserving ()
+  "Section patches use normal revision requests only on advertised app targets."
+  (let ((client (ebp-client-create)) sent)
+    (cl-letf (((symbol-function 'ebp-client--surface-request)
+               (lambda (_client method surface params callback &rest _)
+                 (setq sent (list method surface params callback)) 42)))
+      (should-error (ebp-client-surface-patch client "app:test" 1 nil)
+                    :type 'ebp-ungranted)
+      (should-not sent)
+      (setf (ebp-client-profiles client) '(:app (:features ["surface.patch"])))
+      (should (= 42 (ebp-client-surface-patch
+                     client "app:test" 1
+                     '((:id "body" :node (:t "text" :id "body" :text "hello"))))))
+      (should (eq (car sent) 'surface.patch))
+      (should (= (plist-get (nth 2 sent) :base_revision) 1))
+      (should (vectorp (plist-get (nth 2 sent) :replacements)))
+      (should-error (ebp-client-surface-patch client "widget:test" 1 nil)
+                    :type 'ebp-ungranted))))

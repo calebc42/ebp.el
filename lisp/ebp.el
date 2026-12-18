@@ -2853,6 +2853,21 @@ grant is checked before any revision is reserved, signaling
   (ebp-client--surface-request
    client 'surface.data surface `(:ops ,(vconcat ops)) callback))
 
+(cl-defun ebp-client-surface-patch (client surface base-revision replacements
+                                         &key callback)
+  "Replace identified sections on SURFACE against BASE-REVISION (SPEC 13.9).
+REPLACEMENTS is a list of (:id ID :node NODE) plists.  CLIENT must advertise
+`surface.patch' for app targets.  CALLBACK receives (STATUS ERROR).
+Reserve and absorb revisions through the ordinary surface request path."
+  (unless (and (string-prefix-p "app:" surface)
+               (member "surface.patch"
+                       (append (plist-get (plist-get (ebp-client-profiles client)
+                                                     :app) :features) nil)))
+    (signal 'ebp-ungranted '("surface.patch")))
+  (ebp-client--surface-request
+   client 'surface.patch surface
+   `(:base_revision ,base-revision :replacements ,(vconcat replacements)) callback))
+
 (cl-defun ebp-client-surface-remove (client surface &key callback)
   "Tombstone SURFACE at a fresh revision (SPEC 13.3); returns the revision."
   (ebp-client--surface-request client 'surface.remove surface nil callback))
