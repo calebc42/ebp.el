@@ -13,7 +13,9 @@
 ;;; Code:
 
 (require 'ert)
+(require 'ebp-wire)
 (require 'ebp)
+(require 'ebp-sqlite) ; these tests inspect the default backend
 (require 'ebp-test-common)
 
 (defconst ebp-test--root
@@ -177,6 +179,165 @@ character count, and our encoder reproduces the octet count exactly."
     ;; Encoder: re-framing the decoded text reproduces the same octet count.
     (let ((reframed (ebp-encode-frame body-text)))
       (should (equal reframed bytes)))))
+
+;;;; Framing fuzz (SPEC 6.2, 4.1): the outcome set is closed
+
+;; Every test above pins a fault someone thought of to the outcome SPEC
+;; 6.2 assigns it.  This section asks the question none of them can: is
+;; there a FIFTH outcome?  Random mutations of valid frames are fed to a
+;; fresh decoder, and the only thing asserted is closure — every input ends
+;; in a list of decoded messages or one of the four spec'd signals, never a
+;; raw Lisp error, never a hang.  The generator is seeded, so a failure
+;; reproduces; the failing input is printed as a unibyte literal.
+
+(defconst ebp-test--fuzz-iterations 1500
+  "Mutations per fuzz test; a few seconds under `emacs --batch'.")
+
+(defun ebp-test--fuzz-seeds ()
+  "Valid unibyte frame streams to mutate: every goldens/wire fixture plus
+every frames.golden body framed by this encoder."
+  (let ((seeds '()))
+    (dolist (file (directory-files
+                   (expand-file-name "goldens/wire" ebp-test--ebp) t "\\.bin\\'"))
+      (push (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally file)
+              (buffer-string))
+            seeds))
+    (with-temp-buffer
+      (insert-file-contents (expand-file-name "goldens/frames.golden" ebp-test--ebp))
+      (dolist (line (split-string (buffer-string) "\n" t))
+        (when (string-match "\\`[0-9][0-9] \\(.*\\)\\'" line)
+          (push (ebp-encode-frame (match-string 1 line)) seeds))))
+    (dolist (s seeds) (should-not (multibyte-string-p s)))
+    seeds))
+
+(defun ebp-test--fuzz-byte ()
+  "A random octet biased toward the characters framing cares about."
+  (pcase (random 6)
+    (0 (let ((hot "\r\n: {}[]\",\\0123456789")) (aref hot (random (length hot)))))
+    (1 (random 32))                     ; control octets
+    (2 (+ 128 (random 128)))            ; non-ASCII, mostly invalid UTF-8
+    (_ (random 256))))
+
+(defun ebp-test--fuzz-mutate (bytes)
+  "One random structural or byte-level mutation of unibyte BYTES."
+  (let* ((n (length bytes))
+         (i (if (> n 0) (random n) 0))
+         (j (if (> n 0) (random n) 0))
+         (out
+          (pcase (random 9)
+            (0 (if (zerop n) bytes       ; flip one octet
+                 (concat (substring bytes 0 i) (unibyte-string (ebp-test--fuzz-byte))
+                         (substring bytes (1+ i)))))
+            (1 (concat (substring bytes 0 i) (unibyte-string (ebp-test--fuzz-byte))
+                       (substring bytes i)))             ; insert one octet
+            (2 (if (zerop n) bytes                        ; delete one octet
+                 (concat (substring bytes 0 i) (substring bytes (1+ i)))))
+            (3 (substring bytes 0 i))                     ; truncate
+            (4 (concat (substring bytes 0 (max i j))      ; duplicate a span
+                       (substring bytes (min i j) (max i j))
+                       (substring bytes (max i j))))
+            (5 (concat (substring bytes 0 i) "\r\n\r\n" (substring bytes i)))
+            (6 (concat (substring bytes 0 i)              ; a second header line
+                       (unibyte-string ?\r ?\n) "Content-Length: "
+                       (number-to-string (random 5000000)) (substring bytes i)))
+            (7 (concat bytes bytes))                      ; two frames, pipelined
+            (_ (let ((k (random 4)))                      ; several mutations
+                 (dotimes (_ k) (setq bytes (ebp-test--fuzz-mutate bytes)))
+                 bytes)))))
+    (should-not (multibyte-string-p out))
+    out))
+
+(defun ebp-test--fuzz-chunks (bytes)
+  "Split BYTES at random points, so partial-frame retention is exercised."
+  (let ((chunks '()) (i 0) (n (length bytes)))
+    (while (< i n)
+      (let ((end (min n (+ i 1 (random 40)))))
+        (push (substring bytes i end) chunks)
+        (setq i end)))
+    (nreverse chunks)))
+
+(defconst ebp-test--fuzz-outcomes
+  '(ebp-frame-close ebp-frame-incomplete ebp-parse-error ebp-invalid-request)
+  "SPEC 6.2's complete receiver outcome set, besides decoding.")
+
+(defun ebp-test--fuzz-outcome (chunks)
+  "Feed CHUNKS to a fresh decoder; return `ok', a spec'd signal symbol, or
+\(unexpected . ERR) for anything else."
+  (condition-case err
+      (let ((dec (ebp-make-decoder)))
+        (dolist (c chunks) (ebp-decoder-feed dec c))
+        (ebp-decoder-finish dec)
+        'ok)
+    (error (if (memq (car err) ebp-test--fuzz-outcomes)
+               (car err)
+             (cons 'unexpected err)))))
+
+(ert-deftest ebp-test-fuzz-decoder-outcomes-are-closed ()
+  "SPEC 6.2: for arbitrary input the receiver reaches exactly one of five
+terminal outcomes — decoded messages or the four signals — never a raw
+Lisp error.  Also: feeding the same bytes whole and in random chunks
+yields the same outcome (partial-frame retention is invisible)."
+  (random "ebp-fuzz-decoder")
+  (let ((seeds (ebp-test--fuzz-seeds)))
+    (dotimes (k ebp-test--fuzz-iterations)
+      (let* ((input (ebp-test--fuzz-mutate (nth (random (length seeds)) seeds)))
+             (whole (ebp-test--fuzz-outcome (list input)))
+             (chunked (ebp-test--fuzz-outcome (ebp-test--fuzz-chunks input))))
+        (when (or (consp whole) (consp chunked) (not (eq whole chunked)))
+          (ert-fail (format "iteration %d: whole=%S chunked=%S input=%S"
+                            k whole chunked input)))))))
+
+(ert-deftest ebp-test-fuzz-decoder-is-deterministic-and-exact ()
+  "A valid frame stream decodes to the same messages whole and chunked,
+and a frame's declared length is honored exactly: appending octets after
+a complete frame never alters the messages decoded before them."
+  (random "ebp-fuzz-exact")
+  (let ((seeds (ebp-test--fuzz-seeds)))
+    (dotimes (_ 200)
+      (let* ((bytes (nth (random (length seeds)) seeds))
+             (whole (ebp-test--run-fixture bytes))
+             (chunked (ebp-test--run-fixture-chunked (ebp-test--fuzz-chunks bytes))))
+        (should (equal whole chunked))
+        (when (car whole)
+          ;; Trailing garbage after a complete stream: the earlier
+          ;; messages still decode, whatever happens to the tail.
+          (let* ((tail (ebp-test--fuzz-mutate (unibyte-string ?x)))
+                 (dec (ebp-make-decoder))
+                 (got (condition-case nil
+                          (prog1 (ebp-decoder-feed dec (concat bytes tail))
+                            (ebp-decoder-finish dec))
+                        ((ebp-frame-close ebp-frame-incomplete ebp-parse-error
+                                          ebp-invalid-request)
+                         'faulted))))
+            (unless (eq got 'faulted)
+              (should (equal (seq-take got (length (car whole))) (car whole))))))))))
+
+(ert-deftest ebp-test-fuzz-body-codecs-are-closed-and-agree ()
+  "SPEC 4.1: for arbitrary body text both codecs reach `ebp-parse-error',
+`ebp-invalid-request', or a value — never a raw Lisp error — and they
+reach the SAME outcome, since `ebp--parse-checked' is their one rulebook."
+  (random "ebp-fuzz-bodies")
+  (let ((bodies (with-temp-buffer
+                  (insert-file-contents
+                   (expand-file-name "goldens/frames.golden" ebp-test--ebp))
+                  (cl-loop for line in (split-string (buffer-string) "\n" t)
+                           when (string-match "\\`[0-9][0-9] \\(.*\\)\\'" line)
+                           collect (encode-coding-string (match-string 1 line) 'utf-8)))))
+    (dotimes (k ebp-test--fuzz-iterations)
+      (let* ((input (ebp-test--fuzz-mutate (nth (random (length bodies)) bodies)))
+             (outcome (lambda (fn)
+                        (condition-case err
+                            (progn (funcall fn input) 'ok)
+                          (error (if (memq (car err) '(ebp-parse-error ebp-invalid-request))
+                                     (car err)
+                                   (cons 'unexpected err))))))
+             (alist (funcall outcome #'ebp--parse-body))
+             (plist (funcall outcome #'ebp--parse-message)))
+        (when (or (consp alist) (consp plist) (not (eq alist plist)))
+          (ert-fail (format "iteration %d: alist=%S plist=%S input=%S"
+                            k alist plist input)))))))
 
 ;;;; Encoder syntax (SPEC 6.1)
 
@@ -2920,10 +3081,6 @@ no signal, a nil slot, and 1500 event-retry downstream."
 
 ;;;; SPEC 5.2-5.4: transport profiles (amendment #190)
 
-(defconst ebp-test--dir
-  (file-name-directory (or load-file-name buffer-file-name default-directory))
-  "This test file's directory, where the TLS listener fixture lives.")
-
 (ert-deftest ebp-test-connect-rejects-misconfigured-transport ()
   "A bad transport configuration is a caller error raised before any
 client, store, or socket exists — never a client left redialing."
@@ -2933,27 +3090,29 @@ client, store, or socket exists — never a client left redialing."
                 :type 'error)
   (should-error (ebp-connect nil nil :transport 'loopback-unix)
                 :type 'error)
-  ;; An unpinned network-tls dial is exactly the unverified connection
-  ;; SPEC 5.4 forbids, so the pin is demanded up front.
-  (should-error (ebp-connect "127.0.0.1" 8766 :transport 'network-tls)
-                :type 'error)
-  (should-error (ebp-connect "127.0.0.1" 8766 :transport 'network-tls
-                             :certificate-fingerprint "not-a-digest")
-                :type 'error))
+  ;; A profile a sibling module provides is named with the feature to load.
+  (unless (featurep 'ebp-tls)
+    (let ((err (should-error (ebp-connect "127.0.0.1" 8766 :transport 'network-tls)
+                             :type 'error)))
+      (should (string-search "(require 'ebp-tls)" (error-message-string err))))))
 
-(ert-deftest ebp-test-fingerprint-normalization ()
-  "SPEC 5.4's display form and GnuTLS's spelling name the same digest."
-  (let ((hex (concat (make-string 32 ?a) (make-string 32 ?0))))
-    (should (equal (ebp--normalize-fingerprint hex) hex))
-    (should (equal (ebp--normalize-fingerprint (upcase hex)) hex))
-    (should (equal (ebp--normalize-fingerprint
-                    (concat "sha256:"
-                            (mapconcat #'identity (seq-partition hex 2) ":")))
-                   hex))
-    (should-not (ebp--normalize-fingerprint (substring hex 1)))
-    (should-not (ebp--normalize-fingerprint (concat hex "0")))
-    (should-not (ebp--normalize-fingerprint "sha1:aa"))
-    (should-not (ebp--normalize-fingerprint nil))))
+(ert-deftest ebp-test-core-does-not-load-binder-machinery ()
+  "The SPEC 5.7 pool and strict receiver are `ebp-binder', loaded by the
+binder profile modules; a dialing Emacs — this suite loads only the core,
+the wire layer, and the store — never carries them."
+  (should-not (featurep 'ebp-binder))
+  (should-not (fboundp 'ebp--make-binder))
+  (should-not (fboundp 'ebp--receive-strict)))
+
+(ert-deftest ebp-test-mandatory-dialers-are-registry-entries ()
+  "SPEC 5.2/5.3: the two mandatory dialers plug into the same registry a
+module-provided profile does — a `:open' that returns the socket — so the
+core opens every dialer through one seam and names no profile itself."
+  (dolist (profile '(loopback-tcp loopback-unix))
+    (let ((entry (ebp--transport profile)))
+      (should (eq (plist-get entry :role) 'dialer))
+      (should (functionp (plist-get entry :open)))))
+  (should (functionp (plist-get (ebp--transport 'loopback-unix) :check))))
 
 (ert-deftest ebp-test-transport-loopback-unix-handshakes-to-ready ()
   "SPEC 5.3: the identical handshake over a Unix-domain socket, HOST = path."
@@ -3001,92 +3160,65 @@ Companion — refused before any byte is written, and terminal for redial."
       (funcall (plist-get server :stop))
       (delete-directory dir t))))
 
-(defun ebp-test--tls-fixture ()
-  "A throwaway certificate: (DIR CERT KEY DIGEST), DIGEST the 64-hex SPKI
-SHA-256 exactly as SPEC 5.4 has the Companion display it, computed with
-openssl independently of GnuTLS so the two implementations are compared."
-  (let* ((dir (make-temp-file "ebp-tls" t))
-         (cert (expand-file-name "cert.pem" dir))
-         (key (expand-file-name "key.pem" dir)))
-    (unless (zerop (call-process "openssl" nil nil nil "req" "-x509"
-                                 "-newkey" "ec" "-pkeyopt"
-                                 "ec_paramgen_curve:prime256v1" "-nodes"
-                                 "-keyout" key "-out" cert
-                                 "-subj" "/CN=ebp-test" "-days" "2"))
-      (error "openssl req failed"))
-    (let ((digest
-           (string-trim
-            (shell-command-to-string
-             (format "openssl x509 -in %s -pubkey -noout \
-| openssl pkey -pubin -outform DER | openssl dgst -sha256 | sed 's/.* //'"
-                     (shell-quote-argument cert))))))
-      (unless (string-match-p "\\`[0-9a-f]\\{64\\}\\'" digest)
-        (error "could not compute the SPKI digest: %S" digest))
-      (list dir cert key digest))))
+;;;; The store seam: the core names no backend
 
-(defun ebp-test--start-tls-server (cert key naccept)
-  "Run test/ebp-tls-server.py for NACCEPT connections; return (PROC PORT BUF)."
-  (let* ((port (ebp-test--free-port))
-         (buf (generate-new-buffer " *ebp-tls-server*"))
-         (proc (start-process "ebp-tls-server" buf "python3"
-                              (expand-file-name "ebp-tls-server.py" ebp-test--dir)
-                              (number-to-string port) cert key
-                              (number-to-string naccept))))
-    (set-process-query-on-exit-flag proc nil)
-    (unless (ebp-test--wait (lambda () (ebp-test--buffer-has buf "LISTENING")) 10)
-      (error "TLS fixture did not start: %s"
-             (with-current-buffer buf (buffer-string))))
-    (list proc port buf)))
+(cl-defstruct ebp-test-fake-store
+  "A SPEC 14.4 store that implements only the `ebp-store' contract."
+  file partition (known nil) (closed nil))
 
-(ert-deftest ebp-test-transport-network-tls-pin-gates-the-hello ()
-  "SPEC 5.4: the pin is verified BEFORE `session.hello'.  A mismatch closes
-the transport with nothing written and is terminal; a match — given in
-GnuTLS's spelling — sends the hello inside a TLS 1.3 stream.  The digest
-the pin is checked against was computed by openssl, so this also witnesses
-that GnuTLS's `:public-key-id-sha256' is the SPKI SHA-256 the spec names."
-  (skip-unless (and (fboundp 'gnutls-available-p) (gnutls-available-p)
-                    (executable-find "openssl") (executable-find "python3")))
-  (pcase-let* ((`(,dir ,cert ,key ,digest) (ebp-test--tls-fixture))
-               (`(,server ,port ,buf) (ebp-test--start-tls-server cert key 2)))
+(cl-defmethod ebp-store-known-p ((store ebp-test-fake-store) pairing-id event-id)
+  (and (member (cons pairing-id event-id) (ebp-test-fake-store-known store)) t))
+
+(cl-defmethod ebp-store-admit-completed
+  ((store ebp-test-fake-store) pairing-id event-id _now-ms)
+  (if (ebp-store-known-p store pairing-id event-id)
+      'duplicate
+    (push (cons pairing-id event-id) (ebp-test-fake-store-known store))
+    'admitted))
+
+(cl-defmethod ebp-store-surface-floors ((_store ebp-test-fake-store) _pairing-id)
+  nil)
+
+(cl-defmethod ebp-store-prune ((_store ebp-test-fake-store) _now-ms _retention-ms)
+  0)
+
+(cl-defmethod ebp-store-close ((store ebp-test-fake-store))
+  (setf (ebp-test-fake-store-closed store) t))
+
+(ert-deftest ebp-test-store-is-reached-only-through-the-contract ()
+  "`ebp-store-open-function' is the one seam between the core and a backend.
+A store object that implements nothing but the `ebp-store' generics is
+opened with the resolved path and the partition, carries a full
+`event.action' round trip including the SPEC 14.4 duplicate answer, and
+is closed with the client — so `ebp.el' never needs `ebp-sqlite'."
+  (let* ((dir (make-temp-file "ebp-fake-store" t))
+         (file (expand-file-name "receipts" dir))
+         (opened nil)
+         (ebp-store-open-function
+          (lambda (path partition)
+            (setq opened (list path partition))
+            (make-ebp-test-fake-store :file path :partition partition)))
+         (runs 0)
+         (client (ebp-test--store-client :receipt-file file
+                                         :pairing-id ebp-test--kat-pid))
+         (store (ebp-client-store client)))
     (unwind-protect
         (progn
-          ;; 1. Wrong pin: refused, silent, terminal.
-          (let ((err (should-error
-                      (apply #'ebp-connect "127.0.0.1" port
-                             (ebp-test--kat-config
-                              :transport 'network-tls
-                              :certificate-fingerprint
-                              (concat (make-string 63 ?0) "1")
-                              :reconnect-initial-delay 0.05
-                              :reconnect-max-delay 0.1))
-                      :type 'ebp-transport-refused)))
-            (should (eq (cadr err) 'certificate-mismatch))
-            ;; The observed digest rides the signal so a user can compare it
-            ;; with what the Companion displays.
-            (should (equal (nth 4 err) digest)))
-          (should (ebp-test--wait
-                   (lambda () (ebp-test--buffer-has buf "RECEIVED b''")) 10))
-          (should-not (ebp-test--buffer-has buf "Content-Length"))
-          ;; 2. Right pin, GnuTLS spelling: the hello goes out inside TLS 1.3,
-          ;; synchronously, before anything else can happen.
-          (let ((client (apply #'ebp-connect "127.0.0.1" port
-                               (ebp-test--kat-config
-                                :transport 'network-tls
-                                :certificate-fingerprint
-                                (concat "sha256:"
-                                        (mapconcat #'identity
-                                                   (seq-partition digest 2)
-                                                   ":"))))))
-            (unwind-protect
-                (progn
-                  (should (eq (ebp-client-state client) 'awaiting-nonce))
-                  (should (ebp-test--wait
-                           (lambda () (ebp-test--buffer-has buf "session.hello"))
-                           10))
-                  (should (= 2 (ebp-test--buffer-count buf "HANDSHAKE-OK TLSv1.3"))))
-              (ignore-errors (ebp-client-close client 'test-done)))))
-      (ignore-errors (delete-process server))
-      (ignore-errors (kill-buffer buf))
+          (should (ebp-test-fake-store-p store))
+          (should (equal opened (list file (ebp-client--partition client))))
+          (ebp-client-register-action
+           client "demo.count" (lambda (_c _p) (cl-incf runs) 'accepted))
+          (let ((params (ebp-test--event-params (make-string 32 ?a))))
+            (should (equal "accepted"
+                           (plist-get (ebp-client--handle-event-action client params)
+                                      :status)))
+            (should (equal "duplicate"
+                           (plist-get (ebp-client--handle-event-action client params)
+                                      :status)))
+            (should (= runs 1)))
+          (ebp-client-close client 'test-done)
+          (should (ebp-test-fake-store-closed store)))
+      (ignore-errors (ebp-client-close client 'test-done))
       (delete-directory dir t))))
 
 (provide 'ebp-wire-test)

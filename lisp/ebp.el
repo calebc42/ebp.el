@@ -5,17 +5,26 @@
 
 ;;; Commentary:
 
-;; The Emacs-side wire core for the Emacs Bridge Protocol, written against
-;; the neighboring ebp/SPEC.md (protocol 3, document 3.1.0-draft): framing
-;; (SPEC 6), envelope conventions (SPEC 7),
-;; the JSON data-model receiver rules this layer owns (SPEC 4.1),
-;; pairing/proof construction (SPEC 9), and a pure client session state
-;; machine and reconnect lifecycle (SPEC 5.7, 10.1).  Transport wiring is
-;; generic EBP endpoint behavior; no Jetpacs application policy lives here.
+;; The Emacs-side client engine for the Emacs Bridge Protocol, written
+;; against the neighboring ebp/SPEC.md (protocol 3, document 3.1.0-draft).
+;; The pure wire layer — JSON receiver rules (SPEC 4.1), framing (SPEC 6),
+;; envelope conventions (SPEC 7), proofs (SPEC 9), and the session state
+;; step (SPEC 10.1) — lives in `ebp-wire.el'; this file drives it: the
+;; handshake and session lifecycle over core jsonrpc.el (SPEC 9-10),
+;; reconnect (SPEC 5.7), dispatch (SPEC 7.3), the Emacs halves of the
+;; feature sections, and the transport profiles and registry (SPEC 5).
+;; The machinery a binding Emacs shares across listening profiles — the
+;; SPEC 5.7 pre-authentication pool and the strict receiver — is
+;; `ebp-binder.el'; this file keeps only the candidate adoption seam.
+;; Transport wiring is generic EBP endpoint behavior; no Jetpacs
+;; application policy lives here.
 ;;
-;; Durable SPEC 14.4 EventId receipts are delegated to `ebp-store.el' and
-;; its `ebp-sqlite.el' backend; what this file owns is only the SPEC 14.4
-;; dispatch ordering around them.
+;; Durable SPEC 14.4 EventId receipts are delegated to the `ebp-store.el'
+;; contract.  This file reaches a store only through that contract's
+;; generics and opens one only through `ebp-store-open-function', so no
+;; backend is a load-time dependency; `ebp-sqlite.el' is merely the
+;; default plugged into that option.  What this file owns is only the
+;; SPEC 14.4 dispatch ordering around the store.
 ;;
 ;; Every function cites the section it implements.  Behavior with no
 ;; section is a bug in this file or an amendment owed to the EBP spec.
@@ -24,14 +33,8 @@
 
 (require 'cl-lib)
 (require 'jsonrpc)
-(require 'gnutls)
+(require 'ebp-wire)
 (require 'ebp-store)
-(require 'ebp-sqlite)
-
-;; C primitives present only in a GnuTLS-enabled build; declared so a
-;; build without one still byte-compiles this file clean.
-(declare-function gnutls-peer-status "gnutls.c" (proc))
-(declare-function gnutls-available-p "gnutls.c" ())
 
 ;;;; User options (custom.el: declared defaults, overridable from init.el
 ;;;; with `setopt' without touching code; per-connection config plists
@@ -53,14 +56,30 @@ the directory on first use when it is missing."
 (defcustom ebp-receipt-file "ebp-receipts"
   "Durable store for accepted EventId receipts (SPEC 14.4).
 A relative name is resolved against `ebp-directory'; an absolute path
-is used as given.  The file is a SQLite database opened through
-`ebp-sqlite-open' and partitioned by pairing identity, so one file
-serves several pairings and SPEC 14.4's EventId uniqueness stays scoped
-to each.  Without built-in SQLite, or when the file cannot be opened or
-migrated, no store exists and every `event.action' answers 1500
-event-retry before any handler runs.  A connection's :receipt-file
-config overrides it and resolves the same way."
+is used as given.  The file is opened through `ebp-store-open-function'
+and partitioned by pairing identity, so one file serves several pairings
+and SPEC 14.4's EventId uniqueness stays scoped to each.  When the
+backend is unavailable, or the file cannot be opened or migrated, no
+store exists and every `event.action' answers 1500 event-retry before
+any handler runs.  A connection's :receipt-file config overrides it and
+resolves the same way."
   :type 'file)
+
+(defcustom ebp-store-open-function #'ebp-sqlite-open
+  "Function that opens the durable SPEC 14.4 store behind `ebp-receipt-file'.
+Called as (FILE PAIRING-ID) with the resolved path and the pairing
+identity whose partition the client will use; it returns an object that
+implements every `ebp-store' generic (`ebp-store-known-p',
+`ebp-store-admit-completed', `ebp-store-surface-floors', ...), or
+signals an error, which the client reports and treats as \"no store\".
+This is the only seam through which the core names a backend: the
+default is the SQLite implementation in `ebp-sqlite.el', loaded on
+first use; an application or a test substitutes its own store here."
+  :type 'function)
+
+;; The default backend loads on first call, so `ebp-sqlite.el' is not a
+;; load-time dependency of the core.
+(autoload 'ebp-sqlite-open "ebp-sqlite")
 
 (defun ebp--data-file (name)
   "Absolute path for persisted file NAME under `ebp-directory'.
@@ -80,14 +99,14 @@ A connection's :replay-retry-delay config overrides it."
 
 (defcustom ebp-auto-reconnect t
   "Whether an unexpected transport loss schedules a fresh EBP handshake.
-Under every transport profile this endpoint implements (SPEC 5.2-5.4)
+Under every dialer transport profile (SPEC 5.2-5.4)
 Emacs is the dialer, so Emacs alone can re-establish a transport the
 Companion's platform tore down — an Android process kill, a desktop
 Companion restart, a phone that left the network.  The default keeps one
 logical endpoint alive across those.  Redials use the jittered bounded
 backoff SPEC 5.7 requires of the dialing endpoint.  An explicit
-`session.superseded' notification, a refused transport (a `network-tls'
-certificate mismatch, a Unix socket owned by another user), and
+`session.superseded' notification, a refused transport (a Unix socket
+owned by another user, a certificate pin mismatch under `ebp-tls'), and
 `ebp-client-close' all stop automatic redial.  A connection's
 :auto-reconnect config overrides this option."
   :type 'boolean)
@@ -138,516 +157,6 @@ authentication proofs, clipboard text, SMS/call content, and private
 editor documents that MUST NOT be captured in the clear.  Enable only for
 local development."
   :type 'boolean)
-
-;;;; Errors
-
-;; SPEC 6.2: header-section failures force connection closure.
-(define-error 'ebp-frame-close "EBP framing error requiring connection close")
-;; SPEC 6.2: EOF in the middle of a frame terminates the session.
-(define-error 'ebp-frame-incomplete "EBP frame incomplete at end of stream")
-;; SPEC 6.2: invalid UTF-8 or invalid JSON after a complete body.
-(define-error 'ebp-parse-error "EBP body is not valid UTF-8 JSON")
-;; SPEC 6.2 / 4.1: top-level non-object, batch array, duplicate members.
-(define-error 'ebp-invalid-request "EBP body is not a valid single message object")
-
-;;;; Limits (SPEC 4.5, fixed)
-
-(defconst ebp-max-header-octets 8192
-  "SPEC 4.5: framing header section limit, including the final CRLF pair.")
-(defconst ebp-max-body-octets 4194304
-  "SPEC 4.5: JSON body limit in octets.")
-(defconst ebp-max-request-id-octets 64
-  "SPEC 7.2: request IDs are identifiers of at most 64 ASCII octets.")
-
-;;;; JSON (SPEC 4.1)
-
-(defun ebp--json-parse (text)
-  "Parse TEXT as JSON, returning alists/lists.  Signals `ebp-parse-error'."
-  (condition-case nil
-      (json-parse-string text :object-type 'alist :array-type 'list
-                         :null-object :null :false-object :false)
-    (error (signal 'ebp-parse-error (list text)))))
-
-(defconst ebp-max-safe-integer 9007199254740991
-  "SPEC 4.2: the inclusive EBP integer bound (2^53 - 1).")
-
-(defconst ebp-max-json-depth 64
-  "SPEC 4.5: a JSON body nests at most 64 containers.")
-
-(defun ebp--exceeds-depth-p (text)
-  "Non-nil if TEXT nests JSON containers past `ebp-max-json-depth'.
-One linear scan (string contents and escapes skipped) so a hostile body
-is refused before the recursive parser can exhaust the stack (SPEC 4.5)."
-  (let ((depth 0) (in-string nil) (escaped nil)
-        (i 0) (n (length text)) (over nil))
-    (while (and (< i n) (not over))
-      (let ((c (aref text i)))
-        (cond
-         (in-string
-          (cond (escaped (setq escaped nil))
-                ((eq c ?\\) (setq escaped t))
-                ((eq c ?\") (setq in-string nil))))
-         ((eq c ?\") (setq in-string t))
-         ((or (eq c ?{) (eq c ?\[))
-          (setq depth (1+ depth))
-          (when (> depth ebp-max-json-depth) (setq over t)))
-         ((or (eq c ?}) (eq c ?\])) (setq depth (1- depth)))))
-      (setq i (1+ i)))
-    over))
-
-(defun ebp--check-numbers (value)
-  "Signal `ebp-parse-error' if VALUE carries a number SPEC 4.2 forbids.
-Amendment #99: an integral literal outside the safe range, or a literal
-that overflowed to an infinity, cannot be carried by this data model, so
-it is refused during decoding on the same terms as the 4.5 depth limit.
-Emacs reads oversized integers as bignums and overflowing literals as
-infinities, so both survive `json-parse-string' silently otherwise.  A
-literal that underflowed to zero decodes AS zero and is accepted.
-VALUE is walked structurally: alist conses, array lists, plists, and
-vectors alike, so both decoded shapes (the reference alist codec and the
-jsonrpc plist codec of `ebp--parse-message') are covered."
-  (cond
-   ((vectorp value) (mapc #'ebp--check-numbers value))
-   ((integerp value)
-    (when (or (> value ebp-max-safe-integer)
-              (< value (- ebp-max-safe-integer)))
-      (signal 'ebp-parse-error (list "integer out of range"))))
-   ((floatp value)
-    (when (or (isnan value) (= value 1.0e+INF) (= value -1.0e+INF))
-      (signal 'ebp-parse-error (list "number out of range"))))
-   ((consp value)
-    ;; Walk the spine iteratively: an object or array must cost nesting
-    ;; depth, never recursion depth per member — a 400-member object
-    ;; recursing down its cdr chain exceeds `max-lisp-eval-depth'.  A
-    ;; dotted alist pair ends in a non-list cdr, checked last.
-    (let ((cell value))
-      (while (consp cell)
-        (ebp--check-numbers (car cell))
-        (setq cell (cdr cell)))
-      (ebp--check-numbers cell)))))
-
-(defun ebp--json-serialize (value)
-  "Serialize VALUE (alists/plists per `json-serialize') to a JSON string."
-  (json-serialize value :null-object :null :false-object :false))
-
-(defconst ebp--empty-object (make-hash-table :test #'equal :size 1)
-  "Serializes as {} — SPEC 7.1 requires object params, never null.")
-
-(defun ebp--string-token-end (text start)
-  "Index of the closing quote of the JSON string starting at START in TEXT."
-  (let ((i (1+ start)) (n (length text)))
-    (while (and (< i n) (not (eq (aref text i) ?\")))
-      (setq i (if (eq (aref text i) ?\\) (+ i 2) (1+ i))))
-    (when (>= i n) (signal 'ebp-parse-error (list "unterminated string")))
-    i))
-
-(defun ebp--duplicate-members-p (text)
-  "Non-nil when valid-JSON TEXT contains an object with duplicate member names.
-SPEC 4.1: a receiver MUST reject duplicate member names.  Key comparison is
-semantic (after escape decoding), so \"a\" and \"\\u0061\" collide.
-TEXT must already have parsed successfully."
-  (let ((i 0) (n (length text)) (stack '()))
-    (catch 'dup
-      (while (< i n)
-        (let ((c (aref text i)))
-          (cond
-           ((memq c '(?\s ?\t ?\n ?\r)) (cl-incf i))
-           ((eq c ?{)
-            (push (cons (make-hash-table :test #'equal) 'key) stack)
-            (cl-incf i))
-           ((eq c ?\[) (push 'arr stack) (cl-incf i))
-           ((memq c '(?} ?\])) (pop stack) (cl-incf i))
-           ((eq c ?\")
-            (let* ((end (ebp--string-token-end text i))
-                   (raw (substring text i (1+ end)))
-                   (top (car stack)))
-              (setq i (1+ end))
-              (when (and (consp top) (eq (cdr top) 'key))
-                (let ((key (ebp--json-parse raw)))
-                  (when (gethash key (car top)) (throw 'dup t))
-                  (puthash key t (car top))
-                  (setcdr top 'colon)))))
-           ((eq c ?:)
-            (let ((top (car stack)))
-              (when (and (consp top) (eq (cdr top) 'colon))
-                (setcdr top 'value)))
-            (cl-incf i))
-           ((eq c ?,)
-            (let ((top (car stack)))
-              (when (consp top) (setcdr top 'key)))
-            (cl-incf i))
-           (t ;; number / true / false / null
-            (while (and (< i n)
-                        (not (memq (aref text i)
-                                   '(?, ?} ?\] ?\s ?\t ?\n ?\r))))
-              (cl-incf i))))))
-      nil)))
-
-(defun ebp--decode-utf-8 (bytes)
-  "Decode unibyte BYTES as strict UTF-8 or signal `ebp-parse-error'.
-SPEC 4.1: a receiver MUST reject a body containing invalid UTF-8."
-  (let ((decoded (decode-coding-string bytes 'utf-8)))
-    ;; Emacs maps undecodable bytes to raw-byte characters above #x10FFFF.
-    (if (cl-find-if (lambda (ch) (> ch #x10FFFF)) decoded)
-        (signal 'ebp-parse-error (list "invalid UTF-8"))
-      decoded)))
-
-;;;; Framing decoder (SPEC 6.2)
-
-(cl-defstruct (ebp-decoder (:constructor ebp-make-decoder))
-  (buffer "" :documentation "Pending unibyte bytes."))
-
-(defconst ebp--content-length-re
-  "\\`\\(?:0\\|[1-9][0-9]*\\)\\'"
-  "SPEC 6.1/6.2: unsigned decimal, no leading zeroes except the value 0.
-Anchored to the whole STRING (\\=\\` and \\=\\'), not to lines: Emacs `^' and
-`$' match at line boundaries, so the line-anchored form accepted a bare
-LF inside the value and a value like \"2\\nX: 1\" passed as 2.  The header
-section is split on CRLF only, so such a value is reachable on the wire.")
-
-(defun ebp--parse-header (head)
-  "Parse the unibyte header section HEAD (without the final CRLFCRLF).
-Return the declared body length or signal `ebp-frame-close' (SPEC 6.2)."
-  (let ((lengths '()))
-    (dolist (line (split-string head "\r\n" nil))
-      (when (string-empty-p line)
-        (signal 'ebp-frame-close (list "malformed header line")))
-      (let ((colon (string-search ":" line)))
-        (unless colon
-          (signal 'ebp-frame-close (list "malformed header line")))
-        (let ((name (substring line 0 colon))
-              ;; Receiver MAY accept optional horizontal whitespace.
-              (value (string-trim (substring line (1+ colon)) "[ \t]+" "[ \t]+")))
-          (when (string-equal-ignore-case name "Content-Length")
-            (unless (string-match-p ebp--content-length-re value)
-              (signal 'ebp-frame-close (list "invalid Content-Length value")))
-            (push (string-to-number value) lengths)))))
-    (unless (= (length lengths) 1)
-      (signal 'ebp-frame-close
-              (list (if lengths "duplicate Content-Length" "missing Content-Length"))))
-    (let ((len (car lengths)))
-      (when (> len ebp-max-body-octets)
-        ;; SPEC 6.2: close immediately on an oversized declaration.
-        (signal 'ebp-frame-close (list "oversized body declaration")))
-      len)))
-
-(defun ebp--parse-body (bytes)
-  "Decode one complete frame body BYTES into a message object.
-SPEC 6.2 + 4.1: strict UTF-8, valid JSON, single top-level object,
-no duplicate member names."
-  (let ((text (ebp--decode-utf-8 bytes)))
-    ;; SPEC 4.5/23.5: refuse an over-deep body before the recursive parser
-    ;; can exhaust the stack — enforcement precedes expensive decoding.
-    (when (ebp--exceeds-depth-p text)
-      (signal 'ebp-parse-error (list "nesting depth exceeds 64")))
-    (let ((value (ebp--json-parse text)))
-      (unless (and (listp value) (or (null value) (consp (car value))))
-        ;; Top-level arrays (batches) and scalars are prohibited.
-        (signal 'ebp-invalid-request (list "top-level value is not an object")))
-      ;; `nil' parses ambiguously ({} and [] both -> nil); {} is a valid
-      ;; (if useless) message object, [] is a prohibited batch.  Disambiguate
-      ;; on the first non-whitespace character.
-      (when (and (null value)
-                 (eq (aref (string-trim-left text) 0) ?\[))
-        (signal 'ebp-invalid-request (list "batch arrays are prohibited")))
-      (when (ebp--duplicate-members-p text)
-        (signal 'ebp-invalid-request (list "duplicate member names")))
-      ;; SPEC 4.2 (amendment #99): numbers this data model cannot carry.
-      (ebp--check-numbers value)
-      value)))
-
-(defun ebp--parse-message (bytes)
-  "Decode one complete message body BYTES into a jsonrpc-style keyword plist.
-The SPEC 4.1/6.2 receiver rules `ebp--parse-body' applies for the
-reference alist codec, applied to the live shape `jsonrpc-connection-receive'
-dispatches: strict UTF-8, the 4.5 depth cap before parsing, a single
-top-level object, no duplicate member names, no numbers the data model
-cannot carry.  Arrays decode as vectors, `null' as nil, and `false' as
-`:json-false', exactly as jsonrpc.el's own decoder does.  Signals
-`ebp-parse-error' or `ebp-invalid-request'.  SPEC 23.5: the CALLER binds
-a throwaway `obarray' around this call and runs `ebp--remap-decoded' on
-the result outside it, as the process-filter wrapper in
-`ebp-client--open-dialer-transport' does for jsonrpc.el's parse."
-  (let ((text (ebp--decode-utf-8 bytes)))
-    (when (ebp--exceeds-depth-p text)
-      (signal 'ebp-parse-error (list "nesting depth exceeds 64")))
-    (let ((value (condition-case nil
-                     (json-parse-string text :object-type 'plist
-                                        :array-type 'array
-                                        :null-object nil
-                                        :false-object :json-false)
-                   (error (signal 'ebp-parse-error (list "invalid JSON"))))))
-      ;; {} and null both decode to nil; [] is a vector.  The first
-      ;; non-whitespace character settles what the text actually was.
-      (unless (and (listp value)
-                   (let ((lead (string-trim-left text)))
-                     (and (> (length lead) 0) (eq (aref lead 0) ?{))))
-        (signal 'ebp-invalid-request (list "top-level value is not an object")))
-      (when (ebp--duplicate-members-p text)
-        (signal 'ebp-invalid-request (list "duplicate member names")))
-      (ebp--check-numbers value)
-      value)))
-
-(defun ebp--decoder-next (decoder)
-  "Split the next complete frame off DECODER; return its unibyte body or nil.
-The SPEC 6.2 framing half of the receiver: the header-section bound, the
-`ebp--parse-header' close rules, and partial-frame retention across reads.
-Signals `ebp-frame-close'.  Nil means no complete frame is buffered."
-  (let* ((buf (ebp-decoder-buffer decoder))
-         (term (string-search "\r\n\r\n" buf)))
-    (cond
-     ((null term)
-      ;; SPEC 6.2: the header section may not exceed 8,192 octets.
-      (when (> (length buf) ebp-max-header-octets)
-        (signal 'ebp-frame-close (list "header section too large")))
-      nil)
-     ((> (+ term 4) ebp-max-header-octets)
-      (signal 'ebp-frame-close (list "header section too large")))
-     (t
-      (let* ((len (ebp--parse-header (substring buf 0 term)))
-             (body-start (+ term 4))
-             (body-end (+ body-start len)))
-        (if (< (length buf) body-end)
-            nil                     ; retain partial data across reads
-          (setf (ebp-decoder-buffer decoder) (substring buf body-end))
-          (substring buf body-start body-end)))))))
-
-(defun ebp-decoder-feed (decoder bytes)
-  "Feed unibyte BYTES into DECODER; return the list of complete messages.
-Implements the SPEC 6.2 receiver.  Signals `ebp-frame-close',
-`ebp-parse-error', or `ebp-invalid-request' on the conditions the spec
-assigns to each."
-  (setf (ebp-decoder-buffer decoder)
-        (concat (ebp-decoder-buffer decoder) bytes))
-  (let ((messages '()) body)
-    (while (setq body (ebp--decoder-next decoder))
-      (push (ebp--parse-body body) messages))
-    (nreverse messages)))
-
-(defun ebp-decoder-finish (decoder)
-  "Declare end of stream.  SPEC 6.2: EOF mid-frame terminates the session."
-  (unless (string-empty-p (ebp-decoder-buffer decoder))
-    (signal 'ebp-frame-incomplete
-            (list (length (ebp-decoder-buffer decoder))))))
-
-;;;; Framing encoder (SPEC 6.1)
-
-(defun ebp-encode-frame (json-text)
-  "Wrap JSON-TEXT in exact SPEC 6.1 framing; return unibyte bytes.
-The length is computed after UTF-8 encoding, never from characters."
-  (let ((body (encode-coding-string json-text 'utf-8)))
-    (when (> (length body) ebp-max-body-octets)
-      (signal 'ebp-frame-close (list "body exceeds max_frame_bytes")))
-    (concat (format "Content-Length: %d\r\n\r\n" (length body)) body)))
-
-;;;; Envelope (SPEC 7)
-
-(defun ebp-valid-request-id-p (id)
-  "SPEC 7.2: a string identifier of at most 64 ASCII octets (never
-empty), or a safe integer.  Amendments #34/#80: jsonrpc.el's sequential
-integer ids conform without adaptation; `null' and fractional numbers
-do not."
-  (or (and (integerp id)
-           (<= (- ebp-max-safe-integer) id ebp-max-safe-integer))
-      (and (stringp id)
-           (<= 1 (length id) ebp-max-request-id-octets)
-           (string-match-p "\\`[A-Za-z0-9][A-Za-z0-9._:/-]*\\'" id))))
-
-(defun ebp-request (id method params)
-  "Build a request plist (SPEC 7.1).  PARAMS must be a JSON object value."
-  (unless (ebp-valid-request-id-p id) (error "Invalid request id: %S" id))
-  `(:jsonrpc "2.0" :id ,id :method ,method :params ,params))
-
-(defun ebp-notification (method params)
-  "Build a notification plist (SPEC 7.1)."
-  `(:jsonrpc "2.0" :method ,method :params ,params))
-
-(defun ebp-result-response (id result)
-  "Build a success response (SPEC 7.1).  Empty results are {}, never null."
-  `(:jsonrpc "2.0" :id ,id :result ,result))
-
-(defun ebp-error-response (id code message &optional data)
-  "Build an error response carrying the SPEC 8 shape."
-  `(:jsonrpc "2.0" :id ,id
-    :error (:code ,code :message ,message
-            ,@(when data (list :data data)))))
-
-(defun ebp-message-class (msg)
-  "Classify parsed alist MSG per SPEC 7.1.
-Returns one of `request', `notification', `response', or nil for a
-structurally invalid message."
-  (let ((jsonrpc (alist-get 'jsonrpc msg))
-        (method (alist-get 'method msg))
-        (has-id (assq 'id msg))
-        (has-result (assq 'result msg))
-        (has-error (assq 'error msg)))
-    (cond
-     ((not (equal jsonrpc "2.0")) nil)
-     ((and method has-id (not has-result) (not has-error)) 'request)
-     ((and method (not has-id) (not has-result) (not has-error)) 'notification)
-     ((and (not method) has-id (xor has-result has-error)) 'response)
-     (t nil))))
-
-(defconst ebp--envelope-members '(:jsonrpc :id :method :params :result :error)
-  "SPEC 7.1: the members a message object may carry at the top level.")
-
-(defun ebp--validate-message-plist (msg)
-  "Check keyword plist MSG against SPEC 7.1 or signal `ebp-invalid-request'.
-The signal data is (REASON ID): ID is MSG's request id when it carries a
-valid one, else nil, so a responder can answer an invalid request with
-its id where one exists and with null otherwise.  Runs AFTER
-`ebp--remap-decoded', since the checks compare against source-literal
-keywords.  An unknown top-level member is refused rather than ignored
-because `jsonrpc-connection-receive' destructures the envelope strictly
-and would otherwise fail inside the delivery timer, leaving a request
-unanswered — the unbounded stall SPEC 6.2 forbids."
-  (let* ((has-id (plist-member msg :id))
-         (id (plist-get msg :id))
-         (valid-id (and has-id (ebp-valid-request-id-p id) id))
-         (fail (lambda (reason)
-                 (signal 'ebp-invalid-request (list reason valid-id)))))
-    (unless (equal (plist-get msg :jsonrpc) "2.0")
-      (funcall fail "jsonrpc member is not \"2.0\""))
-    (cl-loop for (k _v) on msg by #'cddr
-             unless (memq k ebp--envelope-members)
-             do (funcall fail "unknown envelope member"))
-    (let ((has-method (plist-member msg :method))
-          (method (plist-get msg :method))
-          (has-result (plist-member msg :result))
-          (has-error (plist-member msg :error)))
-      (when (and has-method
-                 (not (and (stringp method) (ebp--identifier-p method))))
-        (funcall fail "method is not an identifier"))
-      (when (and has-id (not valid-id))
-        (funcall fail "id is not a valid request id"))
-      (when (plist-member msg :params)
-        (let ((params (plist-get msg :params)))
-          (unless (or (null params)
-                      (and (consp params) (symbolp (car params))))
-            (funcall fail "params is not an object"))))
-      (unless (or (and has-method has-id (not has-result) (not has-error))
-                  (and has-method (not has-id) (not has-result) (not has-error))
-                  (and (not has-method) has-id (xor has-result has-error)))
-        (funcall fail "not a request, notification, or response"))
-      msg)))
-
-;;;; Pairing and proofs (SPEC 9)
-
-(defun ebp--hmac-sha256 (key message)
-  "HMAC-SHA256 (RFC 2104) of unibyte MESSAGE with unibyte KEY, binary output."
-  (let* ((block 64)
-         (key (if (> (length key) block)
-                  (secure-hash 'sha256 key nil nil t)
-                key))
-         (key (concat key (make-string (- block (length key)) 0)))
-         (ipad (apply #'unibyte-string
-                      (mapcar (lambda (b) (logxor b #x36)) key)))
-         (opad (apply #'unibyte-string
-                      (mapcar (lambda (b) (logxor b #x5c)) key))))
-    (secure-hash 'sha256
-                 (concat opad (secure-hash 'sha256 (concat ipad message)
-                                           nil nil t))
-                 nil nil t)))
-
-(defun ebp--hex (bytes)
-  "Lowercase hexadecimal of unibyte BYTES."
-  (mapconcat (lambda (b) (format "%02x" b)) bytes ""))
-
-(defun ebp-decode-pairing-token (display)
-  "Decode the 22-character base64url token DISPLAY to 16 raw octets.
-SPEC 9.1: RFC 4648 base64url with padding omitted; both endpoints MUST
-use the decoded raw octets as the HMAC key."
-  (unless (and (stringp display) (= (length display) 22))
-    (error "Pairing token must be 22 base64url characters"))
-  (let ((raw (base64-decode-string (concat display "==") t)))
-    (unless (= (length raw) 16)
-      (error "Pairing token did not decode to 16 octets"))
-    raw))
-
-(defun ebp-valid-nonce-p (s)
-  "SPEC 4.4/9.2: exactly 32 lowercase hexadecimal characters."
-  (and (stringp s) (string-match-p "\\`[0-9a-f]\\{32\\}\\'" s)))
-
-(defun ebp-valid-proof-p (s)
-  "SPEC 4.4: exactly 64 lowercase hexadecimal characters."
-  (and (stringp s) (string-match-p "\\`[0-9a-f]\\{64\\}\\'" s)))
-
-(defun ebp-generate-nonce ()
-  "Fresh 32-hex nonce from the operating system CSPRNG (SPEC 9.2)."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (let ((coding-system-for-read 'binary))
-      ;; /dev/urandom is not seekable, so positioned reads are unusable;
-      ;; take exactly 16 octets through a pipe instead.
-      (call-process "head" "/dev/urandom" t nil "-c" "16"))
-    (unless (= (buffer-size) 16)
-      (error "CSPRNG read returned %d octets" (buffer-size)))
-    (ebp--hex (buffer-string))))
-
-(defun ebp-client-proof (token pairing-id client-nonce server-nonce)
-  "SPEC 9.3 client proof over the exact ASCII concatenation."
-  (ebp--hex (ebp--hmac-sha256
-             token
-             (format "EBP/3 client:%s:%s:%s"
-                     pairing-id client-nonce server-nonce))))
-
-(defun ebp-server-proof (token pairing-id client-nonce server-nonce)
-  "SPEC 9.3 companion proof; note the swapped nonce order."
-  (ebp--hex (ebp--hmac-sha256
-             token
-             (format "EBP/3 companion:%s:%s:%s"
-                     pairing-id server-nonce client-nonce))))
-
-(defun ebp--constant-time-equal (a b)
-  "Compare strings A and B without early exit on the first difference."
-  (and (stringp a) (stringp b)
-       (= (length a) (length b))
-       (let ((diff 0))
-         (dotimes (i (length a))
-           (setq diff (logior diff (logxor (aref a i) (aref b i)))))
-         (zerop diff))))
-
-(defun ebp-verify-server-proof (proof token pairing-id client-nonce server-nonce)
-  "Verify a welcome's server proof (SPEC 9.3).  Malformed proofs never match."
-  (and (ebp-valid-proof-p proof)
-       (ebp--constant-time-equal
-        proof (ebp-server-proof token pairing-id client-nonce server-nonce))))
-
-;;;; Handshake messages (SPEC 9.2)
-
-(defun ebp-hello-params (client-name client-version pairing-id client-nonce wants)
-  "Build `session.hello' params (SPEC 9.2)."
-  `(:protocol 3
-    :client (:name ,client-name :version ,client-version)
-    :pairing_id ,pairing-id
-    :client_nonce ,client-nonce
-    :wants ,(vconcat wants)))
-
-(defun ebp-auth-params (pairing-id client-nonce server-nonce token)
-  "Build `auth.response' params with the computed proof (SPEC 9.3)."
-  `(:pairing_id ,pairing-id
-    :client_nonce ,client-nonce
-    :server_nonce ,server-nonce
-    :client_proof ,(ebp-client-proof token pairing-id client-nonce server-nonce)))
-
-;;;; Client session state machine (SPEC 10.1), pure
-
-;; States: `connected' -> `challenged' -> `syncing' -> `ready'; any -> `closed'.
-;; This is the Emacs-side view: we transition on our own sends and on
-;; verified responses.  Transport wiring arrives in rung W3.
-
-(defun ebp-session-step (state event)
-  "Pure transition: STATE symbol + EVENT symbol -> new state, or nil if illegal.
-Events: `hello-sent', `nonce-received', `auth-sent', `welcome-verified',
-`ready-confirmed', `close'."
-  (pcase (cons state event)
-    (`(connected . hello-sent) 'awaiting-nonce)
-    (`(awaiting-nonce . nonce-received) 'challenged)
-    (`(challenged . auth-sent) 'awaiting-welcome)
-    (`(awaiting-welcome . welcome-verified) 'syncing)
-    (`(syncing . ready-confirmed) 'ready)
-    (`(,_ . close) 'closed)
-    (_ nil)))
 
 ;;;; The connection subclass (kit section 3's sanctioned seam)
 
@@ -742,7 +251,7 @@ them.")
   (revisions (make-hash-table :test #'equal))
   ;; SPEC 14: the action allowlist and the durable EventId receipts.
   (actions (make-hash-table :test #'equal))
-  store          ; nil or an `ebp-sqlite-store' (see `ebp-receipt-file')
+  store          ; nil or an `ebp-store' object from `ebp-store-open-function'
   ;; SPEC 14.6: latest input values by (surface . id), and this side's
   ;; reset history for the P1 #2 reconciliation rule.
   (input-values (make-hash-table :test #'equal))
@@ -1196,7 +705,7 @@ reference alone would leave the secret live in the caller's structure."
     ;; erased rather than left behind under a name nothing owns.
     (when (and (not ok) (stringp file) (file-exists-p file))
       (condition-case err
-          (let ((store (ebp-sqlite-open file partition)))
+          (let ((store (funcall ebp-store-open-function file partition)))
             (unwind-protect
                 (progn (ebp-store-forget-pairing store partition)
                        (setq ok t))
@@ -1223,11 +732,14 @@ reference alone would leave the secret live in the caller's structure."
       (when (stringp token) (ignore-errors (clear-string token))))
     (setf (ebp-client-config client)
           (plist-put (ebp-client-config client) :token nil))
-    ;; SPEC 5.4: revocation destroys the recorded certificate digest too.
-    (when (plist-member (ebp-client-config client) :certificate-fingerprint)
-      (setf (ebp-client-config client)
-            (plist-put (ebp-client-config client)
-                       :certificate-fingerprint nil)))
+    ;; Revocation destroys whatever else the transport profile recorded
+    ;; as pairing material (SPEC 5.4's certificate digest, for one): the
+    ;; profile names those config keys as its `:secrets'.
+    (dolist (key (plist-get (ebp--transport (ebp-client--transport client))
+                            :secrets))
+      (when (plist-member (ebp-client-config client) key)
+        (setf (ebp-client-config client)
+              (plist-put (ebp-client-config client) key nil))))
     ok))
 
 (defun ebp-client--step (client event)
@@ -1680,12 +1192,6 @@ automatic redial."
   '(:node_types :builtins :features :extensions)
   "SPEC 10.2: arrays every target profile MUST contain.")
 
-(defun ebp--identifier-p (value)
-  "Non-nil when VALUE obeys the general EBP identifier grammar (§4.4)."
-  (and (stringp value)
-       (<= 1 (length value) 128)
-       (string-match-p "\\`[A-Za-z0-9][A-Za-z0-9._:/-]*\\'" value)))
-
 (defun ebp--distinct-identifier-vector-p (value &optional namespaced)
   "Non-nil when VALUE is a distinct vector of EBP identifiers.
 When NAMESPACED is non-nil, every identifier must also contain a dot."
@@ -2079,10 +1585,11 @@ event-retry before any handler runs.  The diagnostic names the path so an
 operator can act on it — a pre-SQLite text receipt file, for instance, is
 not migrated and must be removed by hand.
 
-The store's parent directory is created when missing.  `ebp-sqlite-open'
-refuses a missing directory on purpose — the store module never decides
-where files go — so the client, which owns the configured path, makes
-the directory before handing the path down.  A directory that cannot be
+The store's parent directory is created when missing.  A backend
+\(`ebp-sqlite-open', the default `ebp-store-open-function') refuses a
+missing directory on purpose — the store module never decides where
+files go — so the client, which owns the configured path, makes the
+directory before handing the path down.  A directory that cannot be
 created is one more way the store is unavailable."
   (when-let* ((file (plist-get (ebp-client-config client) :receipt-file)))
     (let ((store
@@ -2091,7 +1598,8 @@ created is one more way the store is unavailable."
                  (when-let* ((directory (file-name-directory
                                          (expand-file-name file))))
                    (make-directory directory t))
-                 (ebp-sqlite-open file (ebp-client--partition client)))
+                 (funcall ebp-store-open-function
+                          file (ebp-client--partition client)))
              (error
               (message "ebp: durable receipt store %s unavailable (%s); \
 event.action answers 1500 event-retry"
@@ -3104,342 +2612,20 @@ remain the authored-tree form; this is the out-of-band raise."
    ;; dialog: floor a configured ceiling at 60 s.
    (or (ebp-client--user-paced-timeout ebp-dialog-timeout) 'none)))
 
-;;;; Binder profiles (SPEC 5.7): the pre-authentication pool
-
-;; Under a profile in which Emacs binds (SPEC 5.5 `loopback-websocket',
-;; SPEC 5.6 `emacs-unix') every accepted connection attempts the Section 9
-;; handshake on a CANDIDATE client while the logical client's session
-;; stays live.  SPEC 5.7 bounds those attempts: at most
-;; `ebp-binder-max-pending' concurrent pre-authentication connections, each
-;; closed after `ebp--binder-preauth-deadline' seconds, and when the bound
-;; is reached a new dial evicts the OLDEST rather than being refused —
-;; newest wins, mirroring supersession.  Nothing in that rule is
-;; transport-specific, so the pool lives here and each binder module
-;; supplies only its accept, its socket close, and its connection class.
-
-(defcustom ebp-binder-max-pending 8
-  "Bound on concurrent pre-authentication connections (SPEC 5.7).
-When reached, a new dial evicts the OLDEST pending connection — newest
-wins, mirroring supersession — rather than being refused.  Applies to
-every profile under which Emacs binds."
-  :type 'integer)
-
-(defvar ebp--binder-preauth-deadline 10
-  "Seconds an accepted connection has to finish the Section 9 handshake.
-SPEC 5.7 fixes it at 10; not a user option.  Tests bind it shorter.")
-
-(cl-defstruct (ebp--binder (:constructor ebp--make-binder))
-  "A binding client's listener state, held in `ebp-client-transport-state'.
-CLIENT is the logical client; PROCESS the listening process; ADDRESS the
-port or path it is bound to; PENDING the pre-authentication pool, oldest
-first; CLOSE-SOCKET a function of one bare (candidate-less) socket that
-closes it, defaulting to `delete-process'."
-  client process address (pending nil) close-socket)
-
-(cl-defstruct (ebp--pending (:constructor ebp--make-pending))
-  "One pooled connection: its SOCKET, ACCEPTED-AT, deadline TIMER, and the
-CANDIDATE running its handshake, nil until one exists."
-  socket accepted-at timer candidate)
-
-(defun ebp--binder (client)
-  "CLIENT's `ebp--binder', or nil for a dialer or an unbound binder."
-  (let ((state (ebp-client-transport-state client)))
-    (and (ebp--binder-p state) state)))
-
-(cl-defun ebp--binder-find-pending (binder &key socket candidate)
-  "BINDER's pending entry for SOCKET or CANDIDATE, or nil."
-  (cl-find-if (lambda (entry)
-                (or (and socket (eq (ebp--pending-socket entry) socket))
-                    (and candidate
-                         (eq (ebp--pending-candidate entry) candidate))))
-              (ebp--binder-pending binder)))
-
-(defun ebp--binder-forget (binder entry)
-  "Remove ENTRY from BINDER's pool and cancel its deadline."
-  (when-let* ((timer (ebp--pending-timer entry)))
-    (ignore-errors (cancel-timer timer))
-    (setf (ebp--pending-timer entry) nil))
-  (setf (ebp--binder-pending binder)
-        (delq entry (ebp--binder-pending binder))))
-
-(defun ebp--binder-drop-pending (binder entry reason)
-  "Forget ENTRY and close what it holds: a candidate, or a bare socket."
-  (ebp--binder-forget binder entry)
-  (let ((candidate (ebp--pending-candidate entry))
-        (socket (ebp--pending-socket entry)))
-    (cond
-     (candidate (ebp-client-close candidate reason))
-     ((and socket (process-live-p socket))
-      (funcall (or (ebp--binder-close-socket binder) #'delete-process)
-               socket)))))
-
-(defun ebp--binder-expire (binder entry)
-  "SPEC 5.7: ENTRY did not authenticate within the deadline."
-  (when (memq entry (ebp--binder-pending binder))
-    (ebp--binder-drop-pending binder entry '(preauth-timeout))))
-
-(defun ebp--binder-admit (binder socket)
-  "Admit SOCKET to BINDER's pool, newest wins; return its entry.
-The deadline clock starts here, at accept, so a connection that never
-sends a byte is bounded as well.  Evicts the oldest entries while the
-pool is at `ebp-binder-max-pending'."
-  (while (>= (length (ebp--binder-pending binder))
-             (max 1 ebp-binder-max-pending))
-    (ebp--binder-drop-pending binder (car (ebp--binder-pending binder))
-                              '(preauth-evicted)))
-  (let ((entry (ebp--make-pending :socket socket :accepted-at (float-time))))
-    (setf (ebp--pending-timer entry)
-          (run-at-time ebp--binder-preauth-deadline nil
-                       #'ebp--binder-expire binder entry)
-          (ebp--binder-pending binder)
-          (append (ebp--binder-pending binder) (list entry)))
-    entry))
-
-(defun ebp--binder-start-candidate (binder socket conn)
-  "Run one handshake for BINDER's client over CONN, an accepted SOCKET.
-Creates the candidate (`ebp-client--make-candidate'), points CONN and the
-pool entry at it, and sends `session.hello'.  A hello that cannot be
-written closes the candidate as `(hello-failed ERR)'.  Returns the
-candidate."
-  (let* ((client (ebp--binder-client binder))
-         (candidate (ebp-client--make-candidate client)))
-    (setf (ebp-client-connection candidate) conn
-          (ebp-client-process candidate) socket
-          (ebp--connection-client conn) candidate)
-    (if-let* ((entry (ebp--binder-find-pending binder :socket socket)))
-        (setf (ebp--pending-candidate entry) candidate)
-      ;; Accepted before the pool saw it; still bound it by the deadline.
-      (setf (ebp--pending-candidate (ebp--binder-admit binder socket))
-            candidate))
-    (condition-case err
-        (ebp-client-start candidate)
-      (error
-       (message "ebp: session.hello failed (%s); closing" (car err))
-       (ebp-client-close candidate (list 'hello-failed (car err)))))
-    candidate))
-
-(defun ebp--binder-adopted (client candidate)
-  "Registry `:adopt' for every binder: CANDIDATE became CLIENT's session."
-  (when-let* ((binder (ebp--binder client))
-              (entry (ebp--binder-find-pending binder :candidate candidate)))
-    (ebp--binder-forget binder entry)))
-
-(defun ebp--binder-close (client &optional close-listener)
-  "Drop every pending candidate of CLIENT, then its listener.
-CLOSE-LISTENER, a function of the listening process, defaults to
-`delete-process'.  Clears `ebp-client-transport-state'."
-  (when-let* ((binder (ebp--binder client)))
-    (dolist (entry (copy-sequence (ebp--binder-pending binder)))
-      (ebp--binder-drop-pending binder entry '(listener-closed)))
-    (let ((proc (ebp--binder-process binder)))
-      (when (and proc (process-live-p proc))
-        (ignore-errors (funcall (or close-listener #'delete-process) proc))))
-    (setf (ebp-client-transport-state client) nil)))
-
-(defun ebp--binder-connection-lost (conn)
-  "CONN's transport is gone: forget its pool entry and close its candidate.
-An adopted connection reaches the logical client through CONN's
-`:on-shutdown' (`ebp-client--transport-lost'); a candidate is closed
-here as `(transport-lost)', which is terminal for the candidate only."
-  (when-let* ((c (ebp--connection-client conn)))
-    (when-let* ((parent (ebp-client-parent c))
-                (binder (ebp--binder parent))
-                (entry (ebp--binder-find-pending binder :candidate c)))
-      (ebp--binder-forget binder entry))
-    (when (ebp-client-parent c)
-      (ebp-client-close c '(transport-lost)))))
-
-;;;; Binder profiles: the strict receiver (SPEC 6.2 REQUIRED of a binding Emacs)
-
-(defun ebp--reply-error (conn id code message kind)
-  "Answer a body fault on CONN with a SPEC 8 error response; ID may be nil."
-  (ignore-errors
-    (jsonrpc-connection-send conn :id id
-                             :error (list :code code :message message
-                                          :data (list :kind kind)))))
-
-(defun ebp--schedule-message (conn msg)
-  "Deliver MSG on CONN from a 0-delay timer whose args are (CONN MSG).
-Byte-for-byte jsonrpc.el's own delivery shape (jsonrpc.el 883-897), so
-`ebp-client--backlog' counts it and `ebp--isolate-parsed-messages'
-rewrites it; timers cannot fire inside a process filter, so ordering
-matches the process transport."
-  (let ((timer (timer-create)))
-    (timer-set-time timer (current-time))
-    (timer-set-function timer
-                        (lambda (c m)
-                          (with-temp-buffer
-                            (jsonrpc-connection-receive c m)))
-                        (list conn msg))
-    (timer-activate timer)))
-
-(defun ebp--receive-strict (conn bytes)
-  "Decode one complete message body BYTES under the SPEC 4.1/6.2 receiver rules.
-A parse fault answers -32700, an invalid request -32600, both with id
-null unless the message carried a valid one, and the connection continues
-\(SPEC 6.2).  A valid message is scheduled for dispatch and then run
-through `ebp--isolate-parsed-messages' for the unknown-method sentinel."
-  (let* ((client (ebp--connection-client conn))
-         (msg (condition-case err
-                  (let ((parsed (let ((obarray (obarray-make)))
-                                  (ebp--parse-message bytes))))
-                    (ebp--remap-decoded parsed)
-                    (ebp--validate-message-plist parsed))
-                (ebp-parse-error
-                 (ebp--reply-error conn nil -32700 "Parse error" "parse-error")
-                 nil)
-                (ebp-invalid-request
-                 (ebp--reply-error conn (nth 1 (cdr err)) -32600
-                                   "Invalid Request" "invalid-request")
-                 nil))))
-    (when msg
-      (when ebp-log-events
-        (setq msg (plist-put msg :jsonrpc-json (ebp--decode-utf-8 bytes))))
-      (ebp--schedule-message conn msg)
-      (when client (ebp--isolate-parsed-messages client)))))
-
-;;;; Binder profiles: a strict Content-Length connection over a process
-
-;; `ebp--connection' rents jsonrpc.el's process transport and its tolerant
-;; reader, which SPEC 6.2 permits a DIALING Emacs.  A binding Emacs owes
-;; the strict receiver (SPEC 5.6), so this class owns the process filter
-;; itself and runs the reference decoder: `ebp--decoder-next' for framing,
-;; `ebp--receive-strict' for each body.  Everything above the socket —
-;; dispatchers, continuations, events — is jsonrpc.el's `jsonrpc-connection'.
-
-(defclass ebp--strict-process-connection (ebp--endpoint-mixin jsonrpc-connection)
-  ((process :initarg :process :initform nil
-            :accessor ebp--strict-connection-process)
-   (decoder :initform nil :accessor ebp--strict-connection-decoder)
-   (on-shutdown :initarg :on-shutdown :initform #'ignore
-                :accessor ebp--strict-connection-on-shutdown)
-   (shutdown-started :initform nil
-                     :accessor ebp--strict-connection-shutdown-started))
-  "One accepted stream socket, Content-Length framed, strictly decoded.")
-
-(cl-defmethod initialize-instance :after ((conn ebp--strict-process-connection) _slots)
-  "Take ownership of CONN's process: binary coding, our filter and sentinel."
-  (let ((proc (ebp--strict-connection-process conn)))
-    (setf (ebp--strict-connection-decoder conn) (ebp-make-decoder))
-    (process-put proc :ebp-connection conn)
-    (set-process-coding-system proc 'binary 'binary)
-    (set-process-filter proc #'ebp--strict-filter)
-    (set-process-sentinel proc #'ebp--strict-sentinel)))
-
-(defun ebp--strict-live-p (conn)
-  "Non-nil while CONN's process is open and no shutdown has begun."
-  (let ((proc (ebp--strict-connection-process conn)))
-    (and proc (not (ebp--strict-connection-shutdown-started conn))
-         (process-live-p proc))))
-
-(cl-defmethod jsonrpc-connection-send ((conn ebp--strict-process-connection)
-                                       &rest args
-                                       &key id method _params
-                                       (_result nil result-supplied-p) error
-                                       &allow-other-keys)
-  "SPEC 6.1 sender: one message, serialized under 4.1, in exact framing.
-SPEC 4.5's sender bound applies: a body over `ebp-max-body-octets'
-signals `ebp-frame-close' from `ebp-encode-frame', and
-`ebp-client--request' rolls its claim back."
-  (let* ((method (cond ((null method) nil)
-                       ((keywordp method) (substring (symbol-name method) 1))
-                       ((symbolp method) (symbol-name method))
-                       ((stringp method) method)
-                       (t (error "ebp: bad method %S" method))))
-         (message (cl-loop for (k v) on (copy-sequence args) by #'cddr
-                           unless (eq k :partial)
-                           append (list k (if (eq k :method) method v))))
-         (kind (cond ((or result-supplied-p error) 'reply)
-                     (id 'request)
-                     (method 'notification)))
-         (converted (jsonrpc-convert-to-endpoint conn message kind))
-         (json (json-serialize converted :null-object nil :false-object :json-false))
-         (frame (ebp-encode-frame json)))
-    (unless (ebp--strict-live-p conn)
-      (error "ebp: connection is closed"))
-    (process-send-string (ebp--strict-connection-process conn) frame)
-    (jsonrpc--event conn 'client :json json :kind kind
-                    :message message :foreign-message converted)))
-
-(cl-defmethod jsonrpc-running-p ((conn ebp--strict-process-connection))
-  (ebp--strict-live-p conn))
-
-(cl-defmethod jsonrpc-shutdown ((conn ebp--strict-process-connection) &optional _cleanup)
-  (ebp--strict-conclude conn t))
-
-(defun ebp--strict-conclude (conn close-socket)
-  "Conclude CONN once: fail its continuations locally, then run on-shutdown.
-The sentinel jsonrpc.el's process transport gets for free: every
-outstanding continuation's timer is cancelled and its error-fn called
-with code -1 (`ebp--transport-error-p'), after the continuation list has
-been cleared so a throwing error-fn cannot abandon the rest.  CLOSE-SOCKET
-non-nil also deletes the process; its sentinel then re-enters here and
-is inert."
-  (unless (ebp--strict-connection-shutdown-started conn)
-    (setf (ebp--strict-connection-shutdown-started conn) t)
-    (let ((conts (jsonrpc--continuations conn))
-          (proc (ebp--strict-connection-process conn)))
-      (setf (jsonrpc--continuations conn) nil)
-      (dolist (c conts)
-        (when-let* ((timer (nth 4 c)))
-          (ignore-errors (cancel-timer timer))))
-      (when (and close-socket proc (process-live-p proc))
-        (ignore-errors (delete-process proc)))
-      (dolist (c conts)
-        (condition-case err
-            (funcall (nth 3 c) '(:code -1 :message "Transport closed"))
-          (error (message "ebp: continuation error-fn failed (%s)" (car err)))))
-      (condition-case err
-          (funcall (ebp--strict-connection-on-shutdown conn) conn)
-        (error (message "ebp: on-shutdown failed (%s)" (car err)))))))
-
-(defun ebp--strict-filter (proc bytes)
-  "Feed unibyte BYTES from PROC through the strict receiver.
-Framing faults (`ebp-frame-close': a malformed header, an oversized
-declaration, a header section over the bound) close the connection as
-SPEC 6.2 requires; body faults are answered by `ebp--receive-strict' and
-the connection continues.  The SPEC 22.3 backlog check runs at the
-outermost exit, as for the dialer's filter wrapper."
-  (when-let* ((conn (process-get proc :ebp-connection)))
-    (unless (ebp--strict-connection-shutdown-started conn)
-      (let ((outermost (not ebp--in-filter))
-            (ebp--in-filter t)
-            (decoder (ebp--strict-connection-decoder conn)))
-        (unwind-protect
-            (condition-case err
-                (progn
-                  (setf (ebp-decoder-buffer decoder)
-                        (concat (ebp-decoder-buffer decoder) bytes))
-                  (let (body)
-                    (while (and (not (ebp--strict-connection-shutdown-started conn))
-                                (setq body (ebp--decoder-next decoder)))
-                      (ebp--receive-strict conn body))))
-              (ebp-frame-close
-               (message "ebp: closing connection (%s)" (cadr err))
-               (ignore-errors (jsonrpc-shutdown conn))))
-          (when outermost
-            (when-let* ((client (ebp--connection-client conn)))
-              (ebp-client--inbound-check client))))))))
-
-(defun ebp--strict-sentinel (proc _event)
-  "PROC changed state: once it is no longer live, conclude its connection."
-  (unless (process-live-p proc)
-    (when-let* ((conn (process-get proc :ebp-connection)))
-      (ebp--strict-conclude conn nil)
-      (ebp--binder-connection-lost conn))))
-
-;;;; Transports (SPEC 5.2-5.4): jsonrpc-process-connection, unmodified
+;;;; Transports (SPEC 5.2-5.3) and the profile registry: jsonrpc-process-connection, unmodified
 
 ;; Every profile this endpoint is REQUIRED to implement has Emacs as the
 ;; dialer, which is why one reconnect lifecycle (SPEC 5.7) serves all of
 ;; them and why the profile is chosen here, at the socket, and nowhere
 ;; else: nothing above the process object knows or cares which one
-;; carried the bytes.  The binder profiles above invert only the socket.
-;; `loopback-websocket' (SPEC 5.5) inverts the roles and needs a WebSocket
-;; server Emacs does not ship; it belongs to the optional `ebp-websocket'
-;; feature, never to this file.  What this file provides for it is the
-;; transport registry, the binder role in the lifecycle, and the candidate
-;; adoption seam (`ebp-client--adopt').
+;; carried the bytes.  The binder profiles invert only the socket: their
+;; shared pool and strict receiver are `ebp-binder.el', and the profiles
+;; themselves — `loopback-websocket' (SPEC 5.5), which needs a WebSocket
+;; server Emacs does not ship, and `emacs-unix' (SPEC 5.6) — are the
+;; optional `ebp-websocket' and `ebp-unix' features, never this file.
+;; What this file provides for them is the transport registry, the binder
+;; role in the lifecycle, and the candidate adoption seam
+;; (`ebp-client--make-candidate', `ebp-client--adopt').
 
 ;; SPEC 5.3/5.4: a transport this endpoint MUST refuse to use.  Unlike an
 ;; unavailable listener, which is retried with backoff, a refusal is
@@ -3451,11 +2637,17 @@ outermost exit, as for the dialer's filter wrapper."
 
 (defvar ebp--transport-registry nil
   "Alist of SPEC 5 transport profile SYMBOL -> property plist.
-Properties: `:role' (`dialer' or `binder'), and for a module-provided
-profile `:check' (HOST PORT CONFIG), `:listen' (CLIENT, idempotent),
-`:close' (CLIENT), `:adopt' (CLIENT CANDIDATE).  The three built-in
-dialer profiles register with a role only; their sockets are opened by
-`ebp-client--open-dialer-transport' directly.")
+Properties: `:role' (`dialer' or `binder'); `:check' (HOST PORT CONFIG),
+run by `ebp-connect' before any client exists and expected to signal
+`error' on a misconfiguration; `:secrets', the config keys the profile
+treats as pairing material, erased by `ebp-client-forget-pairing'.
+A dialer also provides `:open' (CLIENT), which returns the connected
+process or signals (`ebp-transport-refused' for a terminal refusal).
+A binder provides `:listen' (CLIENT, idempotent), `:close' (CLIENT), and
+`:adopt' (CLIENT CANDIDATE).  The two mandatory loopback dialers (SPEC
+5.2, 5.3) register below; `network-tls' (SPEC 5.4) is `ebp-tls', the
+binder profiles are `ebp-websocket' and `ebp-unix' on the shared
+`ebp-binder' pool.")
 
 (defvar ebp-transports nil
   "The SPEC 5 transport profile symbols currently registered, newest first.")
@@ -3472,48 +2664,24 @@ replaces the earlier entry."
   "The registry plist for transport profile SYMBOL, or nil."
   (alist-get symbol ebp--transport-registry))
 
-(dolist (profile '(loopback-tcp loopback-unix network-tls))
-  (ebp-register-transport profile :role 'dialer))
-
 (defun ebp-client--transport (client)
   "CLIENT's transport profile symbol; `loopback-tcp' when unconfigured."
   (or (plist-get (ebp-client-config client) :transport) 'loopback-tcp))
-
-(defun ebp--normalize-fingerprint (value)
-  "VALUE as 64 lowercase hex characters, or nil when it is not a digest.
-Accepts the SPEC 5.4 display form (bare hex, any case) and GnuTLS's
-\"sha256:aa:bb:...\" rendering, which is how `gnutls-peer-status' reports
-the same digest.  Never signals."
-  (when (stringp value)
-    (let* ((bare (if (string-prefix-p "sha256:" value)
-                     (substring value (length "sha256:"))
-                   value))
-           (hex (downcase (replace-regexp-in-string ":" "" bare t t))))
-      (and (string-match-p "\\`[0-9a-f]\\{64\\}\\'" hex) hex))))
 
 (defun ebp--check-transport-config (transport host port config)
   "Signal `error' unless TRANSPORT, HOST, PORT, and CONFIG make sense together.
 Runs BEFORE any client, store, or socket exists, so a misconfiguration is
 a synchronous caller error rather than a client stuck redialing — and so
-an unpinned `network-tls' dial, exactly the unverified connection SPEC
-5.4 forbids, can never be attempted."
+a profile's `:check' can veto a dial it must never attempt (an unpinned
+`network-tls' dial, SPEC 5.4).  An unregistered profile that a sibling
+module provides is named with the feature to require."
   (unless (ebp--transport transport)
     (error "ebp: unknown :transport %S (registered: %S%s)" transport ebp-transports
-           (if (eq transport 'loopback-websocket)
-               "; SPEC 5.5 needs (require 'ebp-websocket)" "")))
-  (pcase transport
-    ('loopback-unix
-     (unless (and (stringp host) (not (string-empty-p host)))
-       (error "ebp: loopback-unix takes the socket path as HOST, got %S" host))
-     (when port
-       (error "ebp: loopback-unix takes no PORT, got %S" port)))
-    ('network-tls
-     (unless (and (fboundp 'gnutls-available-p) (gnutls-available-p))
-       (error "ebp: network-tls needs an Emacs built with GnuTLS"))
-     (unless (ebp--normalize-fingerprint
-              (plist-get config :certificate-fingerprint))
-       (error "ebp: network-tls needs :certificate-fingerprint, the 64-hex \
-SHA-256 of the Companion's SubjectPublicKeyInfo shown at pairing (SPEC 5.4)"))))
+           (pcase transport
+             ('network-tls "; SPEC 5.4 needs (require 'ebp-tls)")
+             ('loopback-websocket "; SPEC 5.5 needs (require 'ebp-websocket)")
+             ('emacs-unix "; SPEC 5.6 needs (require 'ebp-unix)")
+             (_ ""))))
   (when-let* ((check (plist-get (ebp--transport transport) :check)))
     (funcall check host port config)))
 
@@ -3557,52 +2725,44 @@ which the caller retries with backoff like a refused TCP connect."
     (make-network-process :name "ebp" :family 'local :service path
                           :noquery t :coding 'utf-8-unix)))
 
-(defun ebp--open-tls-socket (host port fingerprint)
-  "SPEC 5.4: dial HOST:PORT inside TLS and pin the Companion's public key.
-A blocking `make-network-process' completes the TLS handshake before it
-returns, so the peer certificate is known here, before any frame exists.
-Certificate-authority and hostname checks are deliberately off
-\(:verify-error nil): the pin IS the verification, and a self-signed
-per-pairing certificate could pass no other.  The digest GnuTLS reports
-as `:public-key-id-sha256' is the SHA-256 of the DER-encoded
-SubjectPublicKeyInfo — the bytes `openssl x509 -pubkey' hashes and the
-bytes a JVM's `PublicKey.getEncoded' yields — so both ends compute the
-same 64 hex characters from the same certificate.  On a mismatch, or a
-negotiated protocol below TLS 1.3, the socket is closed with nothing
-written and `ebp-transport-refused' is signaled — terminal for redial.
-FINGERPRINT is already normalized by `ebp--normalize-fingerprint'."
-  (let ((proc (make-network-process
-               :name "ebp" :host host :service port :noquery t
-               :coding 'utf-8-unix
-               :tls-parameters
-               (cons 'gnutls-x509pki
-                     (gnutls-boot-parameters
-                      :type 'gnutls-x509pki :hostname host
-                      :verify-error nil :complete-negotiation t)))))
-    (condition-case err
-        (let* ((status (and (process-live-p proc) (gnutls-peer-status proc)))
-               (protocol (plist-get status :protocol))
-               (peer (ebp--normalize-fingerprint
-                      (plist-get (plist-get status :certificate)
-                                 :public-key-id-sha256))))
-          (unless status
-            (error "TLS handshake did not complete"))
-          (unless (and (stringp protocol)
-                       (string-match "\\`TLS\\([0-9]+\\)\\.\\([0-9]+\\)\\'" protocol)
-                       (or (> (string-to-number (match-string 1 protocol)) 1)
-                           (>= (string-to-number (match-string 2 protocol)) 3)))
-            (signal 'ebp-transport-refused
-                    (list 'tls-version-too-low host port protocol)))
-          (unless (and peer (string= peer fingerprint))
-            (signal 'ebp-transport-refused
-                    (list 'certificate-mismatch host port peer)))
-          proc)
-      (error
-       (ignore-errors (delete-process proc))
-       (signal (car err) (cdr err))))))
+;; Pin the coding system of every dialer socket: jsonrpc.el 1.0.25 never
+;; sets one, so an ambient `coding-system-for-read' (or `undecided'
+;; auto-detection picking a non-UTF-8 charset, or DOS eol conversion
+;; mangling the \r\n header terminator) would corrupt framing.
+;;
+;; It MUST be utf-8-unix, NOT binary, even though Content-Length counts
+;; octets: jsonrpc.el's process buffer is MULTIBYTE and
+;; `jsonrpc--process-filter' sizes the body with `position-bytes'.  Under
+;; binary the filter inserts a unibyte string, every octet >= 0x80 becomes
+;; a raw-byte char of 2 internal bytes, `position-bytes' over-counts, and
+;; the body is truncated — the frame is then silently dropped as invalid
+;; JSON.  Verified on 30.1: a framed body carrying "café" dispatches under
+;; utf-8-unix and vanishes under binary.  `ebp--open-unix-socket' and
+;; `ebp-tls--open-socket' pin the same coding system.
+(defun ebp--open-loopback-tcp (client)
+  "SPEC 5.2: dial CLIENT's host and port over plain loopback TCP."
+  (make-network-process
+   :name "ebp" :host (ebp-client-host client) :service (ebp-client-port client)
+   :noquery t :coding 'utf-8-unix))
+
+(defun ebp--check-loopback-unix (host port _config)
+  "SPEC 5.3: HOST is the socket path and there is no PORT."
+  (unless (and (stringp host) (not (string-empty-p host)))
+    (error "ebp: loopback-unix takes the socket path as HOST, got %S" host))
+  (when port
+    (error "ebp: loopback-unix takes no PORT, got %S" port)))
+
+(ebp-register-transport 'loopback-tcp
+                        :role 'dialer
+                        :open #'ebp--open-loopback-tcp)
+(ebp-register-transport 'loopback-unix
+                        :role 'dialer
+                        :check #'ebp--check-loopback-unix
+                        :open (lambda (client)
+                                (ebp--open-unix-socket (ebp-client-host client))))
 
 (defun ebp-client--open-transport (client)
-  "Open CLIENT's configured transport (SPEC 5.2-5.5).
+  "Open CLIENT's configured transport (SPEC 5.2-5.6).
 A dialer profile opens its socket and starts a fresh handshake at once.
 A binder profile ensures its listener is bound and returns with CLIENT
 `closed' for `(listening)': the handshake runs per accepted connection,
@@ -3618,37 +2778,13 @@ CLIENT."
       (ebp-client--open-dialer-transport client))))
 
 (defun ebp-client--open-dialer-transport (client)
-  "Open CLIENT's dialer transport (SPEC 5.2-5.4) and start a fresh handshake."
-  (let* ((host (ebp-client-host client))
-         (port (ebp-client-port client))
-         (transport (ebp-client--transport client))
-         ;; Pin the coding system: jsonrpc.el 1.0.25 never sets one, so an
-         ;; ambient `coding-system-for-read' (or `undecided' auto-detection
-         ;; picking a non-UTF-8 charset, or DOS eol conversion mangling the
-         ;; \r\n header terminator) would corrupt framing.
-         ;;
-         ;; It MUST be utf-8-unix, NOT binary, even though Content-Length
-         ;; counts octets: jsonrpc.el's process buffer is MULTIBYTE and
-         ;; `jsonrpc--process-filter' sizes the body with `position-bytes'.
-         ;; Under binary the filter inserts a unibyte string, every octet
-         ;; >= 0x80 becomes a raw-byte char of 2 internal bytes,
-         ;; `position-bytes' over-counts, and the body is truncated — the
-         ;; frame is then silently dropped as invalid JSON.  Verified on
-         ;; 30.1: a framed body carrying "café" dispatches under
-         ;; utf-8-unix and vanishes under binary.
-         (proc (pcase transport
-                 ('loopback-tcp
-                  (make-network-process
-                   :name "ebp" :host host :service port :noquery t
-                   :coding 'utf-8-unix))
-                 ('loopback-unix (ebp--open-unix-socket host))
-                 ('network-tls
-                  (ebp--open-tls-socket
-                   host port
-                   (ebp--normalize-fingerprint
-                    (plist-get (ebp-client-config client)
-                               :certificate-fingerprint))))
-                 (_ (error "ebp: unknown :transport %S" transport))))
+  "Open CLIENT's dialer transport through its profile's `:open' and start
+a fresh handshake (SPEC 5.2-5.4)."
+  (let* ((transport (ebp-client--transport client))
+         (open (plist-get (ebp--transport transport) :open))
+         (proc (if open
+                   (funcall open client)
+                 (error "ebp: :transport %S has no :open" transport)))
          (conn (apply #'make-instance
                       'ebp--connection
                       :name "ebp" :process proc
@@ -3708,12 +2844,14 @@ active and schedules fresh handshakes with jittered bounded backoff
      Companion's loopback listener, conventionally 127.0.0.1:8765.
   `loopback-unix' (SPEC 5.3): HOST is the Companion's socket path and
      PORT must be nil.  A socket file owned by another user is refused.
-  `network-tls' (SPEC 5.4): HOST:PORT inside TLS 1.3 or later,
-     conventionally port 8766.  :certificate-fingerprint is REQUIRED —
-     the 64-hex SHA-256 of the Companion's SubjectPublicKeyInfo shown at
-     pairing; GnuTLS's \"sha256:aa:bb:...\" spelling is accepted too.  The
-     pin is verified before `session.hello' is sent; a mismatch closes
-     the transport with nothing written.
+
+`network-tls' (SPEC 5.4) is a DIALER profile provided by the optional
+`ebp-tls' feature: HOST:PORT inside TLS 1.3 or later, conventionally port
+8766.  :certificate-fingerprint is REQUIRED — the 64-hex SHA-256 of the
+Companion's SubjectPublicKeyInfo shown at pairing; GnuTLS's
+\"sha256:aa:bb:...\" spelling is accepted too.  The pin is verified before
+`session.hello' is sent; a mismatch closes the transport with nothing
+written.
 
 `loopback-websocket' (SPEC 5.5) is a BINDER profile provided by the
 optional `ebp-websocket' feature: HOST must be 127.0.0.1, PORT is the
